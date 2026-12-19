@@ -1,17 +1,25 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"embed"
+	"errors"
 	"flag"
 	"fmt"
-	"github.com/cheggaaa/pb/v3"
-	"github.com/miekg/dns"
+	"io"
 	"log"
+	"net/netip"
+	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/cheggaaa/pb/v3"
+	"github.com/miekg/dns"
 )
 
 var VERSION = "custom"
@@ -24,6 +32,7 @@ type AppConfig struct {
 	nameserver      []string
 	nameserversFile string
 	domainsFile     string
+	timeout         time.Duration
 }
 
 // the default data files are embedded so the binary works from any directory
@@ -35,11 +44,12 @@ var datasrc embed.FS
 func processFlags() {
 	var appConfig AppConfig
 	flagNumberOfDomains := flag.Int("domains", 100, "number of domains to be tested")
-	flagNameserver := flag.String("nameserver", "", "specify one or more nameservers (comma separated, e.g. 1.1.1.1,9.9.9.9) instead of using defaults")
+	flagNameserver := flag.String("nameserver", "", "specify one or more nameservers (comma separated, e.g. 1.1.1.1,9.9.9.9 or 127.0.0.1:5353) instead of using defaults")
 	flagNameserversFile := flag.String("nameservers-file", "", "path to a CSV file (ip,name,country) with nameservers to test (default: built-in list)")
 	flagDomainsFile := flag.String("domains-file", "", "path to a text file with one domain per line (default: built-in list)")
-	flagContest := flag.Bool("contest", true, "contest=true/false : enable or disable a contest against your locally configured DNS server (default true)")
-	flagDebug := flag.Bool("debug", false, "debug=true/false : enable or disable debugging (default false)")
+	flagContest := flag.Bool("contest", true, "contest=true/false : enable or disable a contest against your locally configured DNS server")
+	flagTimeout := flag.Duration("timeout", 2*time.Second, "time to wait for an answer; unanswered queries count with this time in the ranking")
+	flagDebug := flag.Bool("debug", false, "debug=true/false : enable or disable debugging")
 	flag.Parse()
 	appConfig.numberOfDomains = *flagNumberOfDomains
 	appConfig.debug = *flagDebug
@@ -47,6 +57,7 @@ func processFlags() {
 	appConfig.nameserver = parseNameservers(*flagNameserver, flag.Args())
 	appConfig.nameserversFile = *flagNameserversFile
 	appConfig.domainsFile = *flagDomainsFile
+	appConfig.timeout = *flagTimeout
 	appConfiguration = appConfig
 }
 
@@ -58,34 +69,53 @@ func parseNameservers(value string, args []string) []string {
 	})
 }
 
-// return the IP of the DNS used by the operating system
-func getOSdns() string {
-	// get local dns ip
-	out, err := exec.Command("nslookup", ".").Output()
-	if appConfiguration.debug {
-		fmt.Println("DEBUG: nslookup output")
-		fmt.Printf("%s\n", out)
-	}
-	var errorCode = fmt.Sprint(err)
-	if err != nil {
-		if errorCode == "exit status 1" {
-			// newer versions of nslookup return error code 1 when executing "nslookup ." - but that's fine for us
-			_ = err
-		} else {
-			log.Print("Something went wrong obtaining the local DNS Server - is \"nslookup\" available?")
-			log.Fatal(err)
+// getOSdns returns the DNS server used by the operating system: from /etc/resolv.conf
+// on unix like systems, otherwise from the output of nslookup
+func getOSdns() (string, error) {
+	if runtime.GOOS != "windows" {
+		if config, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil && len(config.Servers) > 0 {
+			if appConfiguration.debug {
+				fmt.Printf("DEBUG: nameservers in /etc/resolv.conf: %v\n", config.Servers)
+			}
+			return config.Servers[0], nil
 		}
 	}
-
-	// fmt.Printf("%s\n", out)
-	re := regexp.MustCompile("([0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3})|(([a-f0-9:]+:+)+[a-f0-9]+)")
-	// fmt.Printf("%q\n", re.FindString(string(out)))
-	var localDNS = re.FindString(string(out))
+	out, err := exec.Command("nslookup", ".").Output()
 	if appConfiguration.debug {
-		fmt.Println("DEBUG: dns server")
-		fmt.Printf("%s\n", localDNS)
+		fmt.Printf("DEBUG: nslookup output\n%s\n", out)
 	}
-	return localDNS
+	// newer versions of nslookup exit with status 1 for "nslookup ." - the output is still fine
+	var exitErr *exec.ExitError
+	if err != nil && !(errors.As(err, &exitErr) && len(out) > 0) {
+		return "", fmt.Errorf("unable to run nslookup: %w", err)
+	}
+	return parseNslookupServer(out)
+}
+
+// parseNslookupServer extracts the server address from nslookup output:
+//
+//	Server:  router.local        (windows)    Server:   127.0.0.53     (unix)
+//	Address:  192.168.1.1                     Address:  127.0.0.53#53
+func parseNslookupServer(out []byte) (string, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	seenServer := false
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		switch {
+		case strings.HasPrefix(line, "Server:"):
+			seenServer = true
+		case seenServer && strings.HasPrefix(line, "Address:"):
+			value := strings.TrimSpace(strings.TrimPrefix(line, "Address:"))
+			value, _, _ = strings.Cut(value, "#")
+			if ip, err := netip.ParseAddr(value); err == nil {
+				return ip.String(), nil
+			}
+			if addrPort, err := netip.ParseAddrPort(value); err == nil {
+				return addrPort.Addr().String(), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no nameserver address found in nslookup output")
 }
 
 // prints welcome messages
@@ -98,52 +128,96 @@ func printWelcome() {
 	fmt.Println("-------------")
 }
 
-func processResults(nsStore *nsInfoMap) []NInfo {
-	nsStore.mutex.Lock()
-	defer nsStore.mutex.Unlock()
-	var nsStoreSorted []NInfo
-	for _, entry := range nsStore.ns {
-		nsResults := nsStoreGetMeasurement(nsStore, entry.IPAddr)
-		entry.rttAvg = nsResults.rttAvg
-		entry.rttMin = nsResults.rttMin
-		entry.rttMax = nsResults.rttMax
-		entry.rttMedian = nsResults.rttMedian
-		entry.rttP95 = nsResults.rttP95
-		entry.ID = int64(nsResults.rttAvg)
-		nsStore.ns[entry.IPAddr] = entry
-		nsStoreSorted = append(nsStoreSorted, entry)
-	}
-	// nameservers without a single successful answer go last
-	sort.Slice(nsStoreSorted, func(i, j int) bool {
-		iOK, jOK := len(nsStoreSorted[i].rtt) > 0, len(nsStoreSorted[j].rtt) > 0
-		if iOK != jOK {
-			return iOK
-		}
-		return nsStoreSorted[i].ID < nsStoreSorted[j].ID
-	})
-	return nsStoreSorted
+func ms(d time.Duration) string {
+	return fmt.Sprintf("%.1f", float64(d)/float64(time.Millisecond))
 }
 
-// prints results
-func printResults(nsStore *nsInfoMap, nsStoreSorted []NInfo) {
-	fmt.Println("")
-	fmt.Println("finished - presenting results: ") // TODO: Colorful representation in a table PLEASE
+// printResults prints the ranking table and the notes on skipped nameservers and dead domains
+func printResults(w io.Writer, nameservers []*NInfo, ranked []*NInfo, dead map[string]bool, timeout time.Duration) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "finished - presenting results (times in ms, best first):")
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "#\tnameserver\tname\tscore\tmedian\tavg\tp95\tmin\tmax\tcached\tsuccess\tfailed\tDNSSEC AD\tvalidates\t")
+	for i, ns := range ranked {
+		s := ns.stats
+		name := ns.Name
+		if len(name) > 28 {
+			name = name[:27] + "…"
+		}
+		ad := "-"
+		if s.answers > 0 {
+			ad = fmt.Sprintf("%d/%d (%.0f%%)", s.authenticated, s.answers, 100*float64(s.authenticated)/float64(s.answers))
+		}
+		if s.successes == 0 {
+			fmt.Fprintf(tw, "%d\t%s\t%s\t-\t-\t-\t-\t-\t-\t-\t0%%\t%d\t%s\t%s\t\n", i+1, ns.IPAddr, name, s.failures(), ad, ns.dnssec)
+			continue
+		}
+		cached := "-"
+		if s.cached.n > 0 {
+			cached = ms(s.cached.median)
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.1f%%\t%d\t%s\t%s\t\n",
+			i+1, ns.IPAddr, name, ms(s.score), ms(s.first.median), ms(s.first.avg), ms(s.first.p95),
+			ms(s.first.min), ms(s.first.max), cached, 100*s.successRate(), s.failures(), ad, ns.dnssec)
+	}
+	tw.Flush()
 
-	for _, nameserver := range nsStoreSorted {
-		fmt.Println("")
-		fmt.Println(nameserver.IPAddr + ": ")
-		if len(nameserver.rtt) == 0 {
-			fmt.Print("WARNING: no successful answers - this nameserver is unreachable or failing ")
-		} else {
-			fmt.Printf("Avg. [%v], Median [%v], 95th perc. [%v], Min. [%v], Max. [%v] ", nameserver.rttAvg, nameserver.rttMedian, nameserver.rttP95, nameserver.rttMin, nameserver.rttMax)
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "score:     median of all queries, a failed query counts as the timeout (%v) - used for the ranking\n", timeout)
+	fmt.Fprintln(w, "median..max: response times of successful first queries of each domain (a mix of cache hits and misses)")
+	fmt.Fprintln(w, "cached:    median of the immediately repeated queries, answered from the resolver cache - about the network latency")
+	fmt.Fprintln(w, "DNSSEC AD: positive answers the resolver authenticated with DNSSEC (AD flag) - only signed domains can be authenticated")
+	fmt.Fprintln(w, "validates: resolver rejects a deliberately broken signature and authenticates a valid one")
+
+	var problems []string
+	for _, ns := range ranked {
+		s := ns.stats
+		if s.failures() == 0 && s.truncated == 0 {
+			continue
 		}
-		if errors := nameserver.ErrorsConnection + nameserver.ErrorsValidation; errors > 0 {
-			fmt.Printf("\nErrors: %d of %d queries failed (%d unreachable/timeout, %d error responses e.g. SERVFAIL) ", errors, nameserver.Count, nameserver.ErrorsConnection, nameserver.ErrorsValidation)
+		var parts []string
+		for _, c := range []struct {
+			n    int
+			what string
+		}{
+			{s.timeouts, "timeouts"},
+			{s.netErrors, "network errors (unreachable/refused)"},
+			{s.rcodeErrors, "error responses (SERVFAIL/REFUSED/...)"},
+			{s.malformed, "malformed replies"},
+			{s.truncated, "truncated replies retried over TCP"},
+		} {
+			if c.n > 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", c.n, c.what))
+			}
 		}
-		if appConfiguration.debug {
-			fmt.Println(nsStoreGetRecord(nsStore, nameserver.IPAddr))
+		problems = append(problems, fmt.Sprintf("%s: %s", ns.IPAddr, strings.Join(parts, ", ")))
+	}
+	if len(problems) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "failures and truncations:")
+		for _, p := range problems {
+			fmt.Fprintln(w, "  "+p)
 		}
-		fmt.Println("")
+	}
+	for _, ns := range nameservers {
+		if ns.skipped != "" {
+			fmt.Fprintf(w, "\nskipped %s: %s", ns.IPAddr, ns.skipped)
+		}
+	}
+	if len(dead) > 0 {
+		names := make([]string, 0, len(dead))
+		for name := range dead {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(w, "\n\n%d domains failed on most nameservers and were excluded for all of them (dead or broken domains): %s\n",
+			len(dead), strings.Join(names, " "))
+	}
+	if appConfiguration.debug {
+		for _, ns := range ranked {
+			fmt.Fprintf(w, "DEBUG: %s %+v\n", ns.IPAddr, ns.stats)
+		}
 	}
 }
 
@@ -153,58 +227,25 @@ func printBye() {
 	fmt.Println("Au revoir!")
 }
 
-func prepareBenchmark(nsStore *nsInfoMap, dStore *dInfoMap) {
+func prepareBenchmark() (*nameserverList, []string) {
+	nsStore := newNameserverList()
 	if appConfiguration.contest {
 		// we need to know who we are testing
-		var localDNS = getOSdns()
-		loadNameserver(nsStore, localDNS, "localhost")
+		localDNS, err := getOSdns()
+		if err != nil {
+			log.Printf("WARNING: unable to find the locally configured DNS server, skipping the contest: %v", err)
+		} else {
+			nsStore.add(localDNS, "local (system resolver)", "LOCAL")
+		}
 	}
 	if err := prepareBenchmarkNameservers(nsStore); err != nil {
 		log.Fatal(err)
 	}
-	if err := prepareBenchmarkDomains(dStore); err != nil {
+	domains, err := prepareBenchmarkDomains()
+	if err != nil {
 		log.Fatal(err)
 	}
-}
-
-func performBenchmark(nsStore *nsInfoMap, dStore *dInfoMap) {
-	// create progress bar
-	bar := pb.Full.Start(len(nsStore.ns) * len(dStore.d))
-	// initialize DNS client
-	c := new(dns.Client)
-	// to avoid overload against one server we will test all defined nameservers with one domain before proceeding
-	for _, domain := range dStore.d {
-
-		m1 := new(dns.Msg)
-		m1.Id = dns.Id()
-		m1.RecursionDesired = true
-		m1.Question = make([]dns.Question, 1)
-		m1.Question[0] = dns.Question{Name: domain.FQDN, Qtype: dns.TypeA, Qclass: dns.ClassINET}
-
-		// iterate through all given nameservers
-		for _, nameserver := range nsStore.ns {
-			in, rtt, err := c.Exchange(m1, "["+nameserver.IPAddr+"]"+":53")
-			switch {
-			case err != nil:
-				nsStoreAddConnectionError(nsStore, nameserver.IPAddr)
-				if appConfiguration.debug {
-					log.Printf("DEBUG: %s query for %s failed: %v", nameserver.IPAddr, domain.FQDN, err)
-				}
-			case in.Rcode != dns.RcodeSuccess && in.Rcode != dns.RcodeNameError:
-				// NXDOMAIN is a valid answer, SERVFAIL/REFUSED/... are not
-				nsStoreAddValidationError(nsStore, nameserver.IPAddr)
-				if appConfiguration.debug {
-					log.Printf("DEBUG: %s answered %s for %s", nameserver.IPAddr, dns.RcodeToString[in.Rcode], domain.FQDN)
-				}
-			default:
-				nsStoreSetRTT(nsStore, nameserver.IPAddr, rtt)
-			}
-			// increment progress bar
-			bar.Increment()
-		}
-		//fmt.Print(".")
-	}
-	bar.Finish()
+	return nsStore, domains
 }
 
 func main() {
@@ -212,21 +253,30 @@ func main() {
 	processFlags()
 	printWelcome()
 
-	// prepare storage for nameservers and domains
-	var nsStore = &nsInfoMap{ns: make(map[string]NInfo)}
-	var dStore = &dInfoMap{d: make(map[string]DInfo)}
-	// var nsStoreSorted []NInfo
+	nsStore, domains := prepareBenchmark()
+	nameservers := nsStore.list
 
-	// based on startup configuration we have to do some preparation
-	prepareBenchmark(nsStore, dStore)
+	var bar *pb.ProgressBar
+	b := newBenchmark(benchConfig{timeout: appConfiguration.timeout, progress: func() { bar.Increment() }})
+	b.prepare(nameservers, ipv6Available())
+	servers := active(nameservers)
+	if len(servers) == 0 {
+		log.Fatal("no nameserver can be tested")
+	}
 
-	// let's go benchmark - iterate through all domains
-	fmt.Println("LETS GO")
+	fmt.Println("warming up and checking DNSSEC validation")
+	b.warmUp(nameservers)
+	for _, ns := range servers {
+		ns.dnssec = b.checkDNSSEC(ns)
+	}
 
-	performBenchmark(nsStore, dStore)
+	fmt.Printf("LETS GO - %d domains, each queried twice against %d nameservers\n", len(domains), len(servers))
+	bar = pb.Full.Start(2 * len(servers) * len(domains))
+	b.run(nameservers, domains)
+	bar.Finish()
 
-	// benchmark has been completed - now we have to tell the results and say good bye
-	var nsStoreSorted = processResults(nsStore)
-	printResults(nsStore, nsStoreSorted)
+	dead := deadDomains(nameservers, domains)
+	ranked := rank(nameservers, dead, b.cfg.timeout)
+	printResults(os.Stdout, nameservers, ranked, dead, b.cfg.timeout)
 	printBye()
 }
